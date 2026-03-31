@@ -4,6 +4,7 @@ use std::mem;
 use std::ptr::{self, NonNull};
 
 use crate::DatabaseKeyIndex;
+use crate::function::memo::MemoHeader;
 use crate::sync::atomic::{AtomicPtr, Ordering};
 use crate::zalsa::MemoIngredientIndex;
 use crate::zalsa::Zalsa;
@@ -182,7 +183,7 @@ pub struct MemoTableWithTypes<'a> {
     memos: &'a MemoTable,
 }
 
-impl MemoTableWithTypes<'_> {
+impl<'a> MemoTableWithTypes<'a> {
     pub(crate) fn insert<M: Memo>(
         self,
         memo_ingredient_index: MemoIngredientIndex,
@@ -233,6 +234,26 @@ impl MemoTableWithTypes<'_> {
         NonNull::new(atomic_memo.load(Ordering::Acquire))
             // SAFETY: We asserted that the type is correct above.
             .map(|memo| unsafe { MemoEntryType::from_dummy(memo) })
+    }
+
+    /// Returns a reference to the [`MemoHeader`] at the given index without knowing the
+    /// concrete memo type. This is possible because all `Memo<C>` types use `#[repr(C)]` with
+    /// `MemoHeader` as their first field, so casting the type-erased pointer to `*const MemoHeader`
+    /// is valid regardless of the concrete `C`.
+    ///
+    /// This enables non-generic code to inspect memo revision metadata (verified_at, revisions, etc.)
+    /// without monomorphizing over the `Configuration` type.
+    #[inline]
+    pub(crate) fn get_memo_header(
+        self,
+        memo_ingredient_index: MemoIngredientIndex,
+    ) -> Option<&'a MemoHeader> {
+        let MemoEntry { atomic_memo } = self.memos.memos.get(memo_ingredient_index.as_usize())?;
+        let ptr = NonNull::new(atomic_memo.load(Ordering::Acquire))?;
+        // SAFETY: All memo types are `#[repr(C)]` with `MemoHeader` as their first field,
+        // so the pointer at offset 0 is always a valid `MemoHeader` regardless of the
+        // concrete memo type `M`. The lifetime is tied to `'a` (the memo table's borrow).
+        Some(unsafe { ptr.cast::<MemoHeader>().as_ref() })
     }
 
     #[cfg(feature = "salsa_unstable")]

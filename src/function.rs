@@ -1,4 +1,5 @@
 pub(crate) use maybe_changed_after::VerifyResult;
+
 pub(crate) use sync::{ClaimGuard, ClaimResult, Reentrancy, SyncGuard, SyncOwner, SyncTable};
 
 use std::any::Any;
@@ -33,7 +34,7 @@ mod execute;
 mod fetch;
 mod inputs;
 mod maybe_changed_after;
-mod memo;
+pub(crate) mod memo;
 mod specify;
 mod sync;
 
@@ -269,7 +270,7 @@ where
         mut memo: memo::Memo<'db, C>,
         memo_ingredient_index: MemoIngredientIndex,
     ) -> &'db memo::Memo<'db, C> {
-        if let Some(tracked_struct_ids) = memo.revisions.tracked_struct_ids_mut() {
+        if let Some(tracked_struct_ids) = memo.header.revisions.tracked_struct_ids_mut() {
             tracked_struct_ids.shrink_to_fit();
         }
 
@@ -336,37 +337,14 @@ where
         visited_edges: &mut FxHashSet<QueryEdge>,
     ) {
         let input = edge.key().key_index();
-
-        let Some(memo) =
-            self.get_memo_from_table_for(zalsa, input, self.memo_ingredient_index(zalsa, input))
-        else {
-            return;
-        };
-
-        let origin = memo.revisions.origin.as_ref();
-
-        visited_edges.insert(edge);
-
-        // Collect the minimum dependency tree.
-        for edge in origin.edges() {
-            // Avoid forming cycles.
-            if visited_edges.contains(edge) {
-                continue;
-            }
-
-            // Avoid flattening edges that we're going to serialize directly.
-            if serialized_edges.contains(edge) {
-                continue;
-            }
-
-            let dependency = zalsa.lookup_ingredient(edge.key().ingredient_index());
-            dependency.collect_minimum_serialized_edges(
-                zalsa,
-                *edge,
-                serialized_edges,
-                visited_edges,
-            )
-        }
+        collect_minimum_serialized_edges_impl(
+            zalsa,
+            input,
+            self.memo_ingredient_index(zalsa, input),
+            edge,
+            serialized_edges,
+            visited_edges,
+        )
     }
 
     /// Returns `final` if the memo has the `verified_final` flag set.
@@ -378,45 +356,21 @@ where
         zalsa: &'db Zalsa,
         input: Id,
     ) -> Option<ProvisionalStatus<'db>> {
-        let memo =
-            self.get_memo_from_table_for(zalsa, input, self.memo_ingredient_index(zalsa, input))?;
-
-        let iteration = memo.revisions.iteration();
-        let verified_final = memo.revisions.verified_final.load(Ordering::Relaxed);
-
-        Some(if verified_final {
-            ProvisionalStatus::Final {
-                iteration,
-                verified_at: memo.verified_at.load(),
-            }
-        } else {
-            ProvisionalStatus::Provisional {
-                iteration,
-                verified_at: memo.verified_at.load(),
-                cycle_heads: memo.cycle_heads(),
-            }
-        })
+        provisional_status_impl(zalsa, input, self.memo_ingredient_index(zalsa, input))
     }
 
     fn set_cycle_iteration_count(&self, zalsa: &Zalsa, input: Id, iteration_count: IterationCount) {
-        let Some(memo) =
-            self.get_memo_from_table_for(zalsa, input, self.memo_ingredient_index(zalsa, input))
-        else {
-            return;
-        };
-
-        memo.revisions
-            .set_iteration_count(Self::database_key_index(self, input), iteration_count);
+        set_cycle_iteration_count_impl(
+            zalsa,
+            self.index,
+            input,
+            self.memo_ingredient_index(zalsa, input),
+            iteration_count,
+        );
     }
 
     fn finalize_cycle_head(&self, zalsa: &Zalsa, input: Id) {
-        let Some(memo) =
-            self.get_memo_from_table_for(zalsa, input, self.memo_ingredient_index(zalsa, input))
-        else {
-            return;
-        };
-
-        memo.revisions.verified_final.store(true, Ordering::Release);
+        finalize_cycle_head_impl(zalsa, input, self.memo_ingredient_index(zalsa, input));
     }
 
     fn flatten_cycle_head_dependencies(
@@ -426,56 +380,19 @@ where
         flattened_input_outputs: &mut FxIndexSet<QueryEdge>,
         seen: &mut FxHashSet<DatabaseKeyIndex>,
     ) {
-        let memo_index = self.memo_ingredient_index(zalsa, id);
-        let Some(memo) = self.get_memo_from_table_for(zalsa, id, memo_index) else {
-            return;
-        };
-
-        let database_key_index = self.database_key_index(id);
-
-        // Only flatten dependencies of provisional queries, because only those
-        // contain cyclic dependencies.
-        if !memo.may_be_provisional() {
-            flattened_input_outputs.insert(QueryEdge::input(database_key_index));
-            return;
-        }
-
-        // There's nothing to do if we've visited this query before.
-        if !seen.insert(database_key_index) {
-            return;
-        }
-
-        let inputs = memo.revisions.origin.as_ref().inputs();
-
-        match C::CYCLE_STRATEGY {
-            // For queries with cycle handling, simply extend the input/outputs, because
-            // they already flattened their own dependencies when completing the query.
-            CycleRecoveryStrategy::FallbackImmediate | CycleRecoveryStrategy::Fixpoint => {
-                flattened_input_outputs.extend(inputs.map(QueryEdge::input));
-            }
-            // For regular queries, recurse
-            CycleRecoveryStrategy::Panic => {
-                for input in inputs {
-                    let ingredient = zalsa.lookup_ingredient(input.ingredient_index());
-                    ingredient.flatten_cycle_head_dependencies(
-                        zalsa,
-                        input.key_index(),
-                        flattened_input_outputs,
-                        seen,
-                    );
-                }
-            }
-        }
+        flatten_cycle_head_dependencies_impl(
+            zalsa,
+            id,
+            self.index,
+            self.memo_ingredient_index(zalsa, id),
+            C::CYCLE_STRATEGY,
+            flattened_input_outputs,
+            seen,
+        );
     }
 
     fn cycle_converged(&self, zalsa: &Zalsa, input: Id) -> bool {
-        let Some(memo) =
-            self.get_memo_from_table_for(zalsa, input, self.memo_ingredient_index(zalsa, input))
-        else {
-            return true;
-        };
-
-        memo.revisions.cycle_converged()
+        cycle_converged_impl(zalsa, input, self.memo_ingredient_index(zalsa, input))
     }
 
     fn mark_as_transfer_target(&self, key_index: Id) -> Option<SyncOwner> {
@@ -501,7 +418,7 @@ where
     }
 
     fn origin<'db>(&self, zalsa: &'db Zalsa, key: Id) -> Option<QueryOriginRef<'db>> {
-        self.origin(zalsa, key)
+        origin_impl(zalsa, key, self.memo_ingredient_index(zalsa, key))
     }
 
     fn mark_validated_output(
@@ -510,7 +427,13 @@ where
         executor: DatabaseKeyIndex,
         output_key: crate::Id,
     ) {
-        self.validate_specified_value(zalsa, executor, output_key);
+        validate_specified_value_impl(
+            zalsa,
+            self.index,
+            executor,
+            output_key,
+            self.memo_ingredient_index(zalsa, output_key),
+        );
     }
 
     fn remove_stale_output(
@@ -632,6 +555,217 @@ where
     }
 }
 
+#[inline(never)]
+fn provisional_status_impl<'db>(
+    zalsa: &'db Zalsa,
+    id: Id,
+    memo_ingredient_index: MemoIngredientIndex,
+) -> Option<ProvisionalStatus<'db>> {
+    let header = zalsa
+        .dyn_memo_table_for(id)
+        .get_memo_header(memo_ingredient_index)?;
+
+    let iteration = header.revisions.iteration();
+    let verified_final = header.revisions.verified_final.load(Ordering::Relaxed);
+
+    Some(if verified_final {
+        ProvisionalStatus::Final {
+            iteration,
+            verified_at: header.verified_at.load(),
+        }
+    } else {
+        ProvisionalStatus::Provisional {
+            iteration,
+            verified_at: header.verified_at.load(),
+            cycle_heads: header.cycle_heads(),
+        }
+    })
+}
+
+#[inline(never)]
+fn set_cycle_iteration_count_impl(
+    zalsa: &Zalsa,
+    index: IngredientIndex,
+    input: Id,
+    memo_ingredient_index: MemoIngredientIndex,
+    iteration_count: IterationCount,
+) {
+    let Some(header) = zalsa
+        .dyn_memo_table_for(input)
+        .get_memo_header(memo_ingredient_index)
+    else {
+        return;
+    };
+
+    header.revisions.set_iteration_count(
+        DatabaseKeyIndex::new(index, input),
+        iteration_count,
+    );
+}
+
+#[inline(never)]
+fn finalize_cycle_head_impl(
+    zalsa: &Zalsa,
+    input: Id,
+    memo_ingredient_index: MemoIngredientIndex,
+) {
+    let Some(header) = zalsa
+        .dyn_memo_table_for(input)
+        .get_memo_header(memo_ingredient_index)
+    else {
+        return;
+    };
+
+    header.revisions.verified_final.store(true, Ordering::Release);
+}
+
+#[inline(never)]
+fn cycle_converged_impl(
+    zalsa: &Zalsa,
+    input: Id,
+    memo_ingredient_index: MemoIngredientIndex,
+) -> bool {
+    let Some(header) = zalsa
+        .dyn_memo_table_for(input)
+        .get_memo_header(memo_ingredient_index)
+    else {
+        return true;
+    };
+
+    header.revisions.cycle_converged()
+}
+
+#[inline(never)]
+fn flatten_cycle_head_dependencies_impl(
+    zalsa: &Zalsa,
+    id: Id,
+    ingredient_index: IngredientIndex,
+    memo_ingredient_index: MemoIngredientIndex,
+    cycle_strategy: CycleRecoveryStrategy,
+    flattened_input_outputs: &mut FxIndexSet<QueryEdge>,
+    seen: &mut FxHashSet<DatabaseKeyIndex>,
+) {
+    let Some(header) = zalsa
+        .dyn_memo_table_for(id)
+        .get_memo_header(memo_ingredient_index)
+    else {
+        return;
+    };
+
+    let database_key_index = DatabaseKeyIndex::new(ingredient_index, id);
+
+    if !header.may_be_provisional() {
+        flattened_input_outputs.insert(QueryEdge::input(database_key_index));
+        return;
+    }
+
+    if !seen.insert(database_key_index) {
+        return;
+    }
+
+    let inputs = header.revisions.origin.as_ref().inputs();
+
+    match cycle_strategy {
+        CycleRecoveryStrategy::FallbackImmediate | CycleRecoveryStrategy::Fixpoint => {
+            flattened_input_outputs.extend(inputs.map(QueryEdge::input));
+        }
+        CycleRecoveryStrategy::Panic => {
+            for input in inputs {
+                let ingredient = zalsa.lookup_ingredient(input.ingredient_index());
+                ingredient.flatten_cycle_head_dependencies(
+                    zalsa,
+                    input.key_index(),
+                    flattened_input_outputs,
+                    seen,
+                );
+            }
+        }
+    }
+}
+
+#[inline(never)]
+fn collect_minimum_serialized_edges_impl(
+    zalsa: &Zalsa,
+    input: Id,
+    memo_ingredient_index: MemoIngredientIndex,
+    edge: QueryEdge,
+    serialized_edges: &mut FxIndexSet<QueryEdge>,
+    visited_edges: &mut FxHashSet<QueryEdge>,
+) {
+    let Some(header) = zalsa
+        .dyn_memo_table_for(input)
+        .get_memo_header(memo_ingredient_index)
+    else {
+        return;
+    };
+
+    let origin = header.revisions.origin.as_ref();
+
+    visited_edges.insert(edge);
+
+    for edge in origin.edges() {
+        if visited_edges.contains(edge) {
+            continue;
+        }
+
+        if serialized_edges.contains(edge) {
+            continue;
+        }
+
+        let dependency = zalsa.lookup_ingredient(edge.key().ingredient_index());
+        dependency.collect_minimum_serialized_edges(
+            zalsa,
+            *edge,
+            serialized_edges,
+            visited_edges,
+        )
+    }
+}
+
+#[inline(never)]
+fn origin_impl<'db>(
+    zalsa: &'db Zalsa,
+    key: Id,
+    memo_ingredient_index: MemoIngredientIndex,
+) -> Option<QueryOriginRef<'db>> {
+    let header = zalsa
+        .dyn_memo_table_for(key)
+        .get_memo_header(memo_ingredient_index)?;
+    Some(header.revisions.origin.as_ref())
+}
+
+#[inline(never)]
+fn validate_specified_value_impl(
+    zalsa: &Zalsa,
+    index: IngredientIndex,
+    executor: DatabaseKeyIndex,
+    key: Id,
+    memo_ingredient_index: MemoIngredientIndex,
+) {
+    let Some(header) = zalsa
+        .dyn_memo_table_for(key)
+        .get_memo_header(memo_ingredient_index)
+    else {
+        return;
+    };
+
+    match header.revisions.origin.as_ref() {
+        QueryOriginRef::Assigned(by_query) => assert_eq!(by_query, executor),
+        _ => panic!(
+            "expected a query assigned by `{:?}`, not `{:?}`",
+            executor, header.revisions.origin,
+        ),
+    }
+
+    let database_key_index = DatabaseKeyIndex::new(index, key);
+    header.mark_as_verified(zalsa, database_key_index);
+    #[cfg(feature = "accumulator")]
+    header
+        .revisions
+        .accumulated_inputs
+        .store(crate::accumulator::accumulated_map::InputAccumulatedValues::Empty);
+}
+
 #[cfg(feature = "persistence")]
 mod persistence {
     use super::{Configuration, IngredientImpl, Memo};
@@ -698,7 +832,7 @@ mod persistence {
 
                 if let Some(memo) = memo.filter(|memo| memo.should_serialize()) {
                     // Flatten the dependencies of this query down to the base inputs.
-                    let flattened_origin = match memo.revisions.origin.as_ref() {
+                    let flattened_origin = match memo.header.revisions.origin.as_ref() {
                         QueryOriginRef::Derived(edges) => {
                             collect_minimum_serialized_edges(
                                 zalsa,

@@ -2,6 +2,7 @@ use std::any::Any;
 use std::fmt::{Debug, Formatter};
 use std::mem::transmute;
 use std::ptr::NonNull;
+use std::sync::atomic::AtomicUsize;
 
 use crate::cycle::{
     CycleHeads, CycleHeadsIterator, IterationCount, ProvisionalStatus, empty_cycle_heads,
@@ -15,6 +16,106 @@ use crate::table::memo::MemoTableWithTypesMut;
 use crate::zalsa::{MemoIngredientIndex, Zalsa};
 use crate::zalsa_local::{QueryOriginRef, QueryRevisions};
 use crate::{Event, EventKind, Id, Revision};
+
+struct MemoState {
+    pub(crate) packed: AtomicUsize,
+}
+
+impl MemoState {
+    const HAS_VALUE_MASK: usize = 1 << (usize::BITS - 1);
+
+    fn new(verified_at: Revision, has_value: bool) -> Self {
+        let mut packed = verified_at.as_usize();
+        assert!(packed & Self::HAS_VALUE_MASK == 0);
+        if has_value {
+            packed |= Self::HAS_VALUE_MASK;
+        }
+
+        Self {
+            packed: AtomicUsize::new(packed),
+        }
+    }
+
+    fn verified_at(&self) -> Revision {
+        let packed = self.packed.load(Ordering::Acquire);
+        Revision::from(packed & !Self::HAS_VALUE_MASK)
+    }
+
+    fn store_verified_at(&self, revision: Revision) {
+        self.packed.store(revision);
+    }
+
+    fn has_value(&self) -> Revision {
+        self.packed.load()
+    }
+}
+
+/// The non-generic portion of a [`Memo`], containing revision tracking metadata.
+///
+/// This is extracted so that code which only needs to inspect revision state
+/// (verified_at, durability, cycle heads, etc.) can operate without knowing
+/// the concrete output type, avoiding monomorphization.
+///
+/// # Safety
+///
+/// [`Memo`] uses `#[repr(C)]` with `header` as its first field, so a pointer
+/// to a `Memo<C>` can be safely cast to `*const MemoHeader`.
+#[derive(Debug)]
+pub struct MemoHeader {
+    /// Last revision when this memo was verified; this begins
+    /// as the current revision.
+    pub(crate) verified_at: AtomicRevision,
+
+    /// Revision information
+    pub(crate) revisions: QueryRevisions,
+}
+
+impl MemoHeader {
+    /// True if this may be a provisional cycle-iteration result.
+    #[inline]
+    pub(crate) fn may_be_provisional(&self) -> bool {
+        !self.revisions.verified_final.load(Ordering::Relaxed)
+    }
+
+    /// Cycle heads that should be propagated to dependent queries.
+    #[inline(always)]
+    pub(crate) fn cycle_heads(&self) -> &CycleHeads {
+        if self.may_be_provisional() {
+            self.revisions.cycle_heads()
+        } else {
+            empty_cycle_heads()
+        }
+    }
+
+    /// Returns `true` if this memo was part of a cycle in its last iteration.
+    #[inline(always)]
+    pub(crate) fn was_cycle_participant(&self) -> bool {
+        !self.revisions.cycle_heads().is_empty()
+    }
+
+    /// Mark memo as having been verified in the `revision_now`, which should
+    /// be the current revision.
+    #[inline]
+    pub(crate) fn mark_as_verified(&self, zalsa: &Zalsa, database_key_index: DatabaseKeyIndex) {
+        zalsa.event(&|| {
+            Event::new(EventKind::DidValidateMemoizedValue {
+                database_key: database_key_index,
+            })
+        });
+
+        self.verified_at.store(zalsa.current_revision());
+    }
+
+    pub(crate) fn mark_outputs_as_verified(
+        &self,
+        zalsa: &Zalsa,
+        database_key_index: DatabaseKeyIndex,
+    ) {
+        for output in self.revisions.origin.as_ref().outputs() {
+            output.mark_validated_output(zalsa, database_key_index);
+        }
+    }
+}
 
 impl<C: Configuration> IngredientImpl<C> {
     /// Inserts the memo for the given key; (atomically) overwrites and returns any previously existing memo
@@ -64,7 +165,7 @@ impl<C: Configuration> IngredientImpl<C> {
         memo_ingredient_index: MemoIngredientIndex,
     ) {
         let map = |memo: &mut Memo<'static, C>| {
-            match memo.revisions.origin.as_ref() {
+            match memo.header.revisions.origin.as_ref() {
                 QueryOriginRef::Assigned(_) | QueryOriginRef::DerivedUntracked(_) => {
                     // Careful: Cannot evict memos whose values were
                     // assigned as output of another query
@@ -82,17 +183,17 @@ impl<C: Configuration> IngredientImpl<C> {
     }
 }
 
+/// A memoized query result, combining non-generic revision metadata ([`MemoHeader`])
+/// with the generic output value.
 #[derive(Debug)]
+#[repr(C)]
 pub struct Memo<'db, C: Configuration> {
+    /// Note that this be the first field of any `Memo` to enable casting
+    /// `&Memo<'_, _>` to `&MemoHeader`.
+    pub(super) header: MemoHeader,
+
     /// The result of the query, if we decide to memoize it.
     pub(super) value: Option<C::Output<'db>>,
-
-    /// Last revision when this memo was verified; this begins
-    /// as the current revision.
-    pub(super) verified_at: AtomicRevision,
-
-    /// Revision information
-    pub(super) revisions: QueryRevisions,
 }
 
 impl<'db, C: Configuration> Memo<'db, C> {
@@ -106,9 +207,11 @@ impl<'db, C: Configuration> Memo<'db, C> {
             "Memo must be finalized if it has no cycle heads"
         );
         Memo {
+            header: MemoHeader {
+                verified_at: AtomicRevision::from(revision_now),
+                revisions,
+            },
             value,
-            verified_at: AtomicRevision::from(revision_now),
-            revisions,
         }
     }
 
@@ -122,52 +225,13 @@ impl<'db, C: Configuration> Memo<'db, C> {
     /// True if this may be a provisional cycle-iteration result.
     #[inline]
     pub(super) fn may_be_provisional(&self) -> bool {
-        // Relaxed is OK here, because `verified_final` is only ever mutated in one direction (from
-        // `false` to `true`), and changing it to `true` on memos with cycle heads where it was
-        // ever `false` is purely an optimization; if we read an out-of-date `false`, it just means
-        // we might go validate it again unnecessarily.
-        !self.revisions.verified_final.load(Ordering::Relaxed)
+        self.header.may_be_provisional()
     }
 
     /// Cycle heads that should be propagated to dependent queries.
     #[inline(always)]
     pub(super) fn cycle_heads(&self) -> &CycleHeads {
-        if self.may_be_provisional() {
-            self.revisions.cycle_heads()
-        } else {
-            empty_cycle_heads()
-        }
-    }
-
-    /// Returns `true` if this memo was part of a cycle in it's last iteration.
-    #[inline(always)]
-    pub(super) fn was_cycle_participant(&self) -> bool {
-        !self.revisions.cycle_heads().is_empty()
-    }
-
-    /// Mark memo as having been verified in the `revision_now`, which should
-    /// be the current revision.
-    /// The caller is responsible to update the memo's `accumulated` state if their accumulated
-    /// values have changed since.
-    #[inline]
-    pub(super) fn mark_as_verified(&self, zalsa: &Zalsa, database_key_index: DatabaseKeyIndex) {
-        zalsa.event(&|| {
-            Event::new(EventKind::DidValidateMemoizedValue {
-                database_key: database_key_index,
-            })
-        });
-
-        self.verified_at.store(zalsa.current_revision());
-    }
-
-    pub(super) fn mark_outputs_as_verified(
-        &self,
-        zalsa: &Zalsa,
-        database_key_index: DatabaseKeyIndex,
-    ) {
-        for output in self.revisions.origin.as_ref().outputs() {
-            output.mark_validated_output(zalsa, database_key_index);
-        }
+        self.header.cycle_heads()
     }
 
     pub(super) fn tracing_debug(&self) -> impl std::fmt::Debug + use<'_, 'db, C> {
@@ -186,8 +250,8 @@ impl<'db, C: Configuration> Memo<'db, C> {
                             &"None"
                         },
                     )
-                    .field("verified_at", &self.memo.verified_at)
-                    .field("revisions", &self.memo.revisions)
+                    .field("verified_at", &self.memo.header.verified_at)
+                    .field("revisions", &self.memo.header.revisions)
                     .finish()
             }
         }
@@ -201,11 +265,11 @@ where
     C::Output<'static>: Send + Sync + Any,
 {
     fn remove_outputs(&self, zalsa: &Zalsa, executor: DatabaseKeyIndex) {
-        for stale_output in self.revisions.origin.as_ref().outputs() {
+        for stale_output in self.header.revisions.origin.as_ref().outputs() {
             stale_output.remove_stale_output(zalsa, executor);
         }
 
-        for (identity, id) in self.revisions.tracked_struct_ids() {
+        for (identity, id) in self.header.revisions.tracked_struct_ids() {
             let key = DatabaseKeyIndex::new(identity.ingredient_index(), *id);
             key.remove_stale_output(zalsa, executor);
         }
@@ -213,7 +277,7 @@ where
 
     #[cfg(feature = "salsa_unstable")]
     fn memory_usage(&self) -> crate::database::MemoInfo {
-        let size_of = std::mem::size_of::<Memo<C>>() + self.revisions.allocation_size();
+        let size_of = std::mem::size_of::<Memo<C>>() + self.header.revisions.allocation_size();
         let heap_size = if let Some(value) = self.value.as_ref() {
             C::heap_size(value)
         } else {
@@ -253,16 +317,10 @@ mod persistence {
 
     impl<'db, C: Configuration> Memo<'db, C> {
         pub(crate) fn with_origin(&self, origin: QueryOrigin) -> MappedMemo<'_, 'db, C> {
-            let Memo {
-                ref verified_at,
-                ref value,
-                ref revisions,
-            } = *self;
-
             MappedMemo {
-                value: value.as_ref(),
-                verified_at: AtomicRevision::from(verified_at.load()),
-                revisions: revisions.with_origin(origin),
+                value: self.value.as_ref(),
+                verified_at: AtomicRevision::from(self.header.verified_at.load()),
+                revisions: self.header.revisions.with_origin(origin),
             }
         }
     }
@@ -343,9 +401,11 @@ mod persistence {
             let memo = DeserializeMemo::<C>::deserialize(deserializer)?;
 
             Ok(Memo {
+                header: super::MemoHeader {
+                    verified_at: memo.verified_at,
+                    revisions: memo.revisions,
+                },
                 value: Some(memo.value.0),
-                verified_at: memo.verified_at,
-                revisions: memo.revisions,
             })
         }
     }

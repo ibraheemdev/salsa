@@ -131,7 +131,7 @@ impl AtomicRevision {
 
     pub fn load(&self) -> Revision {
         Revision {
-            // SAFETY: We know that the value is non-zero because we only ever store `START` which 1, or a
+            // SAFETY: We know that the value is non-zero because we only ever store `START` which is 1, or a
             // Revision which is guaranteed to be non-zero.
             generation: unsafe { NonZeroUsize::new_unchecked(self.data.load(Ordering::Acquire)) },
         }

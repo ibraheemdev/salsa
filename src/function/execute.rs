@@ -2,7 +2,7 @@ use smallvec::SmallVec;
 
 use crate::active_query::CompletedQuery;
 use crate::cycle::{CycleHeads, CycleRecoveryStrategy, IterationCount};
-use crate::function::memo::Memo;
+use crate::function::memo::{Memo, MemoHeader};
 use crate::function::sync::ReleaseMode;
 use crate::function::{ClaimGuard, Configuration, IngredientImpl};
 use crate::hash::{FxHashSet, FxIndexSet};
@@ -125,40 +125,17 @@ where
 
         let database_key_index = claim_guard.database_key_index();
         let zalsa = claim_guard.zalsa();
-
         let id = database_key_index.key_index();
+
+        let mut driver = ExecuteMaybeIterate::new(zalsa, database_key_index);
 
         // Our provisional value from the previous iteration, when doing fixpoint iteration.
         // This is different from `opt_old_memo` which might be from a different revision.
         let mut last_provisional_memo_opt: Option<&Memo<'db, C>> = None;
 
-        let mut last_stale_tracked_ids: Vec<(Identity, Id)> = Vec::new();
-        let mut iteration_count = IterationCount::initial();
-
         if let Some(old_memo) = opt_old_memo {
-            if old_memo.verified_at.load() == zalsa.current_revision() {
-                // The `DependencyGraph` locking propagates panics when another thread is blocked on a panicking query.
-                // However, the locking doesn't handle the case where a thread fetches the result of a panicking
-                // cycle head query **after** all locks were released. That's what we do here.
-                // We could consider re-executing the entire cycle but:
-                // a) It's tricky to ensure that all queries participating in the cycle will re-execute
-                //    (we can't rely on `iteration_count` being updated for nested cycles because the nested cycles may have completed successfully).
-                // b) It's guaranteed that this query will panic again anyway.
-                // That's why we simply propagate the panic here. It simplifies our lives and it also avoids duplicate panic messages.
-                if old_memo.value.is_none() {
-                    tracing::warn!(
-                        "Propagating panic for cycle head that panicked in an earlier execution in that revision"
-                    );
-                    Cancelled::PropagatedPanic.throw();
-                }
-
-                // Only use the last provisional memo if it was a cycle head in the last iteration. This is to
-                // force at least two executions.
-                if old_memo.cycle_heads().contains(&database_key_index) {
-                    last_provisional_memo_opt = Some(old_memo);
-                }
-
-                iteration_count = old_memo.revisions.iteration();
+            if driver.setup_from_old_memo(&old_memo.header, old_memo.value.is_some()) {
+                last_provisional_memo_opt = Some(old_memo);
             }
         }
 
@@ -166,197 +143,120 @@ where
             PoisonProvisionalIfPanicking::new(self, zalsa, id, memo_ingredient_index);
 
         let (new_value, completed_query) = loop {
-            let active_query = claim_guard
-                .zalsa_local()
-                .push_query(database_key_index, iteration_count);
+            let active_query = driver.push_query(claim_guard);
 
-            // Tracked struct ids that existed in the previous revision
-            // but weren't recreated in the last iteration. It's important that we seed the next
-            // query with these ids because the query might re-create them as part of the next iteration.
-            // This is not only important to ensure that the re-created tracked structs have the same ids,
-            // it's also important to ensure that these tracked structs get removed
-            // if they aren't recreated when reaching the final iteration.
-            active_query.seed_tracked_struct_ids(&last_stale_tracked_ids);
-
-            let (mut new_value, mut active_query) = Self::execute_query(
+            let (mut new_value, active_query) = Self::execute_query(
                 db,
                 zalsa,
                 active_query,
                 last_provisional_memo_opt.or(opt_old_memo),
             );
 
-            // Take the cycle heads to not-fight-rust's-borrow-checker.
-            let mut cycle_heads = active_query.take_cycle_heads();
-
-            // If there are no cycle heads, break out of the loop.
-            if cycle_heads.is_empty() {
-                let mut completed_query = active_query.pop();
-
-                if !iteration_count.is_initial() {
-                    iteration_count = iteration_count.increment().unwrap_or_else(|| {
-                        tracing::warn!(
-                            "{database_key_index:?}: execute: too many cycle iterations"
-                        );
-                        panic!("{database_key_index:?}: execute: too many cycle iterations")
-                    });
-
-                    completed_query
-                        .revisions
-                        .update_cycle_participant_iteration_count(iteration_count);
-                }
-
-                break (new_value, completed_query);
-            }
-
-            let (max_iteration_count, depends_on_self) = collect_all_cycle_heads(
-                zalsa,
-                &mut cycle_heads,
-                database_key_index,
-                iteration_count,
-            );
-
-            let outer_cycle = outer_cycle(
-                zalsa,
-                claim_guard.zalsa_local(),
-                &cycle_heads,
-                database_key_index,
-            );
-
-            // Did the new result we got depend on our own provisional value, in a cycle?
-            // If not, return because this query is not a cycle head.
-            if !depends_on_self {
-                let Some(outer_cycle) = outer_cycle else {
-                    panic!(
-                        "cycle participant with non-empty cycle heads and that doesn't depend on itself must have an outer cycle responsible to finalize the query later (query: {database_key_index:?}, cycle heads: {cycle_heads:?})."
-                    );
-                };
-
-                // For FallbackImmediate, use the fallback value instead of the computed value
-                // for all cycle participants. This ensures that the results don't depend on the query call order, see
-                // https://github.com/salsa-rs/salsa/pull/798#issuecomment-2812855285.
-                let new_value = if C::CYCLE_STRATEGY == CycleRecoveryStrategy::FallbackImmediate {
-                    C::cycle_initial(db, id, C::id_to_input(zalsa, id))
-                } else {
-                    new_value
-                };
-
-                let completed_query = complete_cycle_participant(
-                    active_query,
-                    claim_guard,
-                    cycle_heads,
-                    outer_cycle,
-                    iteration_count,
-                );
-
-                break (new_value, completed_query);
-            }
-
-            // Get the last provisional value for this query so that we can compare it with the new value
-            // to test if the cycle converged.
-            let last_provisional_memo = last_provisional_memo_opt.unwrap_or_else(|| {
-                // This is our first time around the loop; a provisional value must have been
-                // inserted into the memo table when the cycle was hit, so let's pull our
-                // initial provisional value from there.
-                let memo = self
-                    .get_memo_from_table_for(zalsa, id, memo_ingredient_index)
-                    .unwrap_or_else(|| {
-                        unreachable!(
-                            "{database_key_index:#?} is a cycle head, \
-                                        but no provisional memo found"
-                        )
-                    });
-
-                debug_assert!(memo.may_be_provisional());
-                memo
-            });
-
-            let last_provisional_value = last_provisional_memo.value.as_ref();
-
-            let last_provisional_value = last_provisional_value.expect(
-                "`fetch_cold_cycle` should have inserted a provisional memo with Cycle::initial",
-            );
-            tracing::debug!(
-                "{database_key_index:?}: execute: \
-                I am a cycle head, comparing last provisional value with new value"
-            );
-
-            // If this is the outermost cycle, use the maximum iteration count of all cycles.
-            // This is important for when later iterations introduce new cycle heads (that then
-            // become the outermost cycle). We want to ensure that the iteration count keeps increasing
-            // for all queries or they won't be re-executed because `validate_same_iteration` would
-            // pass when we go from 1 -> 0 and then increment by 1 to 1).
-            iteration_count = if outer_cycle.is_none() {
-                max_iteration_count
-            } else {
-                // Otherwise keep the iteration count because outer cycles
-                // already have a cycle head with this exact iteration count (and we don't allow
-                // heads from different iterations).
-                iteration_count
-            };
-
-            // For FallbackImmediate, the value always converges immediately (we use the
-            // fallback directly). We still iterate if metadata hasn't converged.
-            // For Fixpoint, ask the recovery function what value to use and check convergence.
-            let value_converged = if C::CYCLE_STRATEGY == CycleRecoveryStrategy::FallbackImmediate {
-                // Use the fallback value instead of the computed value.
-                new_value = C::cycle_initial(db, id, C::id_to_input(zalsa, id));
-                true
-            } else {
-                let cycle = Cycle {
-                    head_ids: cycle_heads.ids(),
-                    id,
-                    iteration: iteration_count.as_u32(),
-                };
-                // We are in a cycle that hasn't converged; ask the user's
-                // cycle-recovery function what to do (it may return the same value or a different one):
-                new_value = C::recover_from_cycle(
-                    db,
-                    &cycle,
-                    last_provisional_value,
-                    new_value,
-                    C::id_to_input(zalsa, id),
-                );
-
-                C::values_equal(&new_value, last_provisional_value)
-            };
-
-            let new_cycle_heads = active_query.take_cycle_heads();
-            assert_no_new_cycle_heads(&cycle_heads, new_cycle_heads, database_key_index);
-
-            let completed_query = match try_complete_cycle_head(
-                active_query,
-                claim_guard,
-                cycle_heads,
-                &last_provisional_memo.revisions,
-                outer_cycle,
-                iteration_count,
-                value_converged,
-            ) {
-                Ok(completed_query) => {
+            match driver.process_after_execute(active_query, claim_guard, C::CYCLE_STRATEGY) {
+                CycleAction::Done(completed_query) => {
                     break (new_value, completed_query);
                 }
-                Err((completed_query, new_iteration_count)) => {
-                    iteration_count = new_iteration_count;
-                    completed_query
+                CycleAction::Participant {
+                    completed_query,
+                    needs_fallback,
+                } => {
+                    if needs_fallback {
+                        new_value = C::cycle_initial(db, id, C::id_to_input(zalsa, id));
+                    }
+                    break (new_value, completed_query);
                 }
-            };
+                CycleAction::CheckConvergence {
+                    active_query,
+                    cycle_heads,
+                    outer_cycle,
+                } => {
+                    // Get the last provisional value for this query so that we can compare
+                    // it with the new value to test if the cycle converged.
+                    let last_provisional_memo = last_provisional_memo_opt.unwrap_or_else(|| {
+                        // This is our first time around the loop; a provisional value
+                        // must have been inserted into the memo table when the cycle
+                        // was hit, so let's pull our initial provisional value from there.
+                        let memo = self
+                            .get_memo_from_table_for(zalsa, id, memo_ingredient_index)
+                            .unwrap_or_else(|| {
+                                unreachable!(
+                                    "{database_key_index:#?} is a cycle head, \
+                                        but no provisional memo found"
+                                )
+                            });
 
-            let new_memo = self.insert_memo(
-                zalsa,
-                id,
-                Memo::new(
-                    Some(new_value),
-                    zalsa.current_revision(),
-                    completed_query.revisions,
-                ),
-                memo_ingredient_index,
-            );
+                        debug_assert!(memo.may_be_provisional());
+                        memo
+                    });
 
-            last_provisional_memo_opt = Some(new_memo);
+                    let last_provisional_value = last_provisional_memo.value.as_ref().expect(
+                        "`fetch_cold_cycle` should have inserted a provisional memo \
+                        with Cycle::initial",
+                    );
+                    tracing::debug!(
+                        "{database_key_index:?}: execute: \
+                        I am a cycle head, comparing last provisional value with new value"
+                    );
 
-            last_stale_tracked_ids = completed_query.stale_tracked_structs;
+                    // For FallbackImmediate, the value always converges immediately (we use
+                    // the fallback directly). We still iterate if metadata hasn't converged.
+                    // For Fixpoint, ask the recovery function what value to use and check
+                    // convergence.
+                    let value_converged =
+                        if C::CYCLE_STRATEGY == CycleRecoveryStrategy::FallbackImmediate {
+                            // Use the fallback value instead of the computed value.
+                            new_value = C::cycle_initial(db, id, C::id_to_input(zalsa, id));
+                            true
+                        } else {
+                            let cycle = Cycle {
+                                head_ids: cycle_heads.ids(),
+                                id,
+                                iteration: driver.iteration_count().as_u32(),
+                            };
+                            // We are in a cycle that hasn't converged; ask the user's
+                            // cycle-recovery function what to do:
+                            new_value = C::recover_from_cycle(
+                                db,
+                                &cycle,
+                                last_provisional_value,
+                                new_value,
+                                C::id_to_input(zalsa, id),
+                            );
 
-            continue;
+                            C::values_equal(&new_value, last_provisional_value)
+                        };
+
+                    match driver.complete_or_continue(
+                        active_query,
+                        claim_guard,
+                        cycle_heads,
+                        &last_provisional_memo.header.revisions,
+                        outer_cycle,
+                        value_converged,
+                    ) {
+                        ConvergenceResult::Done(completed_query) => {
+                            break (new_value, completed_query);
+                        }
+                        ConvergenceResult::Continue(completed_query) => {
+                            let CompletedQuery {
+                                revisions,
+                                stale_tracked_structs,
+                            } = completed_query;
+
+                            let new_memo = self.insert_memo(
+                                zalsa,
+                                id,
+                                Memo::new(Some(new_value), zalsa.current_revision(), revisions),
+                                memo_ingredient_index,
+                            );
+
+                            last_provisional_memo_opt = Some(new_memo);
+                            driver.set_stale_tracked_ids(stale_tracked_structs);
+                            continue;
+                        }
+                    }
+                }
+            }
         };
 
         tracing::debug!(
@@ -375,20 +275,7 @@ where
         opt_old_memo: Option<&Memo<'db, C>>,
     ) -> (C::Output<'db>, ActiveQueryGuard<'db>) {
         if let Some(old_memo) = opt_old_memo {
-            // If we already executed this query once, then use the tracked-struct ids from the
-            // previous execution as the starting point for the new one.
-            active_query.seed_tracked_struct_ids(old_memo.revisions.tracked_struct_ids());
-
-            // Copy over all inputs and outputs from a previous iteration.
-            // This is necessary to:
-            // * ensure that tracked struct created during the previous iteration
-            //   (and are owned by the query) are alive even if the query in this iteration no longer creates them.
-            // * ensure the final returned memo depends on all inputs from all iterations.
-            if old_memo.may_be_provisional()
-                && old_memo.verified_at.load() == zalsa.current_revision()
-            {
-                active_query.seed_iteration(&old_memo.revisions);
-            }
+            seed_from_old_memo_header(zalsa, &active_query, &old_memo.header);
         }
 
         // Query was not previously executed, or value is potentially
@@ -453,6 +340,279 @@ impl<C: Configuration> Drop for PoisonProvisionalIfPanicking<'_, C> {
             self.ingredient
                 .insert_memo(self.zalsa, self.id, memo, self.memo_ingredient_index);
         }
+    }
+}
+
+/// What to do after executing the query function in a cycle iteration.
+enum CycleAction<'db> {
+    /// Query completed without being in a cycle (or completed a non-initial
+    /// iteration with no cycle heads).
+    Done(CompletedQuery),
+    /// This is a cycle participant (not head). If `needs_fallback` is true,
+    /// the caller should replace the value with `C::cycle_initial`.
+    Participant {
+        completed_query: CompletedQuery,
+        needs_fallback: bool,
+    },
+    /// This is a cycle head. Caller needs to do the generic convergence check
+    /// and then call [`CycleDriver::complete_or_continue`].
+    CheckConvergence {
+        active_query: ActiveQueryGuard<'db>,
+        cycle_heads: CycleHeads,
+        outer_cycle: Option<DatabaseKeyIndex>,
+    },
+}
+
+/// What to do after the convergence check.
+enum ConvergenceResult {
+    /// Iteration converged (or was handed off to an outer cycle).
+    Done(CompletedQuery),
+
+    /// Need to iterate again. Caller should insert the provisional memo
+    /// and continue the loop.
+    Continue(CompletedQuery),
+}
+
+/// State machine for driving the cycle iteration loop in `execute_maybe_iterate`.
+struct ExecuteMaybeIterate<'db> {
+    zalsa: &'db Zalsa,
+    database_key_index: DatabaseKeyIndex,
+    iteration_count: IterationCount,
+    last_stale_tracked_ids: Vec<(Identity, Id)>,
+}
+
+impl<'db> ExecuteMaybeIterate<'db> {
+    fn new(zalsa: &'db Zalsa, database_key_index: DatabaseKeyIndex) -> Self {
+        Self {
+            zalsa,
+            database_key_index,
+            iteration_count: IterationCount::initial(),
+            last_stale_tracked_ids: Vec::new(),
+        }
+    }
+
+    fn iteration_count(&self) -> IterationCount {
+        self.iteration_count
+    }
+
+    fn set_stale_tracked_ids(&mut self, ids: Vec<(Identity, Id)>) {
+        self.last_stale_tracked_ids = ids;
+    }
+
+    /// Sets up iteration state from the old memo's header. Returns `true` if the
+    /// old memo should be used as the last provisional value.
+    ///
+    /// **Important:** The header must come from `opt_old_memo`, NOT from the memo
+    /// table. During `deep_verify_memo`, a cycle initial memo may be inserted into
+    /// the table, so `dyn_memo_table_for` could return a different (newer) header.
+    ///
+    /// # Panics
+    /// Propagates a panic if the old memo was a poison memo (value is `None`).
+    #[inline(never)]
+    fn setup_from_old_memo(&mut self, header: &MemoHeader, old_memo_has_value: bool) -> bool {
+        if header.verified_at.load() != self.zalsa.current_revision() {
+            return false;
+        }
+
+        // The `DependencyGraph` locking propagates panics when another thread is
+        // blocked on a panicking query. However, the locking doesn't handle the case
+        // where a thread fetches the result of a panicking cycle head query **after**
+        // all locks were released. That's what we do here.
+        // We could consider re-executing the entire cycle but:
+        // a) It's tricky to ensure that all queries participating in the cycle will
+        //    re-execute (we can't rely on `iteration_count` being updated for nested
+        //    cycles because the nested cycles may have completed successfully).
+        // b) It's guaranteed that this query will panic again anyway.
+        // That's why we simply propagate the panic here.
+        if !old_memo_has_value {
+            tracing::warn!(
+                "Propagating panic for cycle head that panicked in an earlier \
+                execution in that revision"
+            );
+            Cancelled::PropagatedPanic.throw();
+        }
+
+        // Only use the last provisional memo if it was a cycle head in the last
+        // iteration. This is to force at least two executions.
+        let use_as_provisional = header.cycle_heads().contains(&self.database_key_index);
+        self.iteration_count = header.revisions.iteration();
+        use_as_provisional
+    }
+
+    /// Pushes a new query for the current iteration and seeds it with stale
+    /// tracked struct ids from the previous iteration.
+    #[inline(never)]
+    fn push_query(&self, claim_guard: &ClaimGuard<'db>) -> ActiveQueryGuard<'db> {
+        let active_query = claim_guard
+            .zalsa_local()
+            .push_query(self.database_key_index, self.iteration_count);
+
+        // Tracked struct ids that existed in the previous revision but weren't
+        // recreated in the last iteration. It's important that we seed the next
+        // query with these ids because the query might re-create them as part of
+        // the next iteration. This is not only important to ensure that the
+        // re-created tracked structs have the same ids, it's also important to
+        // ensure that these tracked structs get removed if they aren't recreated
+        // when reaching the final iteration.
+        active_query.seed_tracked_struct_ids(&self.last_stale_tracked_ids);
+        active_query
+    }
+
+    /// Analyzes cycle heads after query execution and determines what to do next.
+    #[inline(never)]
+    fn process_after_execute(
+        &mut self,
+        mut active_query: ActiveQueryGuard<'db>,
+        claim_guard: &mut ClaimGuard<'db>,
+        cycle_strategy: CycleRecoveryStrategy,
+    ) -> CycleAction<'db> {
+        // Take the cycle heads to not-fight-rust's-borrow-checker.
+        let mut cycle_heads = active_query.take_cycle_heads();
+
+        // If there are no cycle heads, break out of the loop.
+        if cycle_heads.is_empty() {
+            let mut completed_query = active_query.pop();
+
+            if !self.iteration_count.is_initial() {
+                self.iteration_count = self.iteration_count.increment().unwrap_or_else(|| {
+                    tracing::warn!(
+                        "{:?}: execute: too many cycle iterations",
+                        self.database_key_index
+                    );
+                    panic!(
+                        "{:?}: execute: too many cycle iterations",
+                        self.database_key_index
+                    )
+                });
+
+                completed_query
+                    .revisions
+                    .update_cycle_participant_iteration_count(self.iteration_count);
+            }
+
+            return CycleAction::Done(completed_query);
+        }
+
+        let (max_iteration_count, depends_on_self) = collect_all_cycle_heads(
+            self.zalsa,
+            &mut cycle_heads,
+            self.database_key_index,
+            self.iteration_count,
+        );
+
+        let outer_cycle_opt = outer_cycle(
+            self.zalsa,
+            claim_guard.zalsa_local(),
+            &cycle_heads,
+            self.database_key_index,
+        );
+
+        // Did the new result we got depend on our own provisional value, in a
+        // cycle? If not, return because this query is not a cycle head.
+        if !depends_on_self {
+            let Some(outer_cycle) = outer_cycle_opt else {
+                panic!(
+                    "cycle participant with non-empty cycle heads and that doesn't \
+                    depend on itself must have an outer cycle responsible to finalize \
+                    the query later (query: {:?}, cycle heads: {cycle_heads:?}).",
+                    self.database_key_index
+                );
+            };
+
+            // For FallbackImmediate, use the fallback value instead of the computed
+            // value for all cycle participants. This ensures that the results don't
+            // depend on the query call order, see
+            // https://github.com/salsa-rs/salsa/pull/798#issuecomment-2812855285.
+            let needs_fallback = cycle_strategy == CycleRecoveryStrategy::FallbackImmediate;
+
+            let completed_query = complete_cycle_participant(
+                active_query,
+                claim_guard,
+                cycle_heads,
+                outer_cycle,
+                self.iteration_count,
+            );
+
+            return CycleAction::Participant {
+                completed_query,
+                needs_fallback,
+            };
+        }
+
+        // If this is the outermost cycle, use the maximum iteration count of all
+        // cycles. This is important for when later iterations introduce new cycle
+        // heads (that then become the outermost cycle). We want to ensure that the
+        // iteration count keeps increasing for all queries or they won't be
+        // re-executed because `validate_same_iteration` would pass when we go from
+        // 1 -> 0 and then increment by 1 to 1).
+        self.iteration_count = if outer_cycle_opt.is_none() {
+            max_iteration_count
+        } else {
+            // Otherwise keep the iteration count because outer cycles already have
+            // a cycle head with this exact iteration count (and we don't allow heads
+            // from different iterations).
+            self.iteration_count
+        };
+
+        CycleAction::CheckConvergence {
+            active_query,
+            cycle_heads,
+            outer_cycle: outer_cycle_opt,
+        }
+    }
+
+    /// After the generic convergence check, determines whether to stop or
+    /// continue iterating.
+    #[inline(never)]
+    fn complete_or_continue(
+        &mut self,
+        mut active_query: ActiveQueryGuard<'db>,
+        claim_guard: &mut ClaimGuard<'db>,
+        cycle_heads: CycleHeads,
+        last_provisional_revisions: &QueryRevisions,
+        outer_cycle: Option<DatabaseKeyIndex>,
+        value_converged: bool,
+    ) -> ConvergenceResult {
+        let new_cycle_heads = active_query.take_cycle_heads();
+        assert_no_new_cycle_heads(&cycle_heads, new_cycle_heads, self.database_key_index);
+
+        match try_complete_cycle_head(
+            active_query,
+            claim_guard,
+            cycle_heads,
+            last_provisional_revisions,
+            outer_cycle,
+            self.iteration_count,
+            value_converged,
+        ) {
+            Ok(completed_query) => ConvergenceResult::Done(completed_query),
+            Err((completed_query, new_iteration_count)) => {
+                self.iteration_count = new_iteration_count;
+                ConvergenceResult::Continue(completed_query)
+            }
+        }
+    }
+}
+
+/// Seeds the active query from an old memo's header (non-generic).
+#[inline(never)]
+fn seed_from_old_memo_header(
+    zalsa: &Zalsa,
+    active_query: &ActiveQueryGuard<'_>,
+    header: &MemoHeader,
+) {
+    // If we already executed this query once, then use the tracked-struct ids from
+    // the previous execution as the starting point for the new one.
+    active_query.seed_tracked_struct_ids(header.revisions.tracked_struct_ids());
+
+    // Copy over all inputs and outputs from a previous iteration.
+    // This is necessary to:
+    // * ensure that tracked struct created during the previous iteration
+    //   (and are owned by the query) are alive even if the query in this iteration
+    //   no longer creates them.
+    // * ensure the final returned memo depends on all inputs from all iterations.
+    if header.may_be_provisional() && header.verified_at.load() == zalsa.current_revision() {
+        active_query.seed_iteration(&header.revisions);
     }
 }
 

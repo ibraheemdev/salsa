@@ -1,14 +1,11 @@
-#[cfg(feature = "accumulator")]
-use crate::accumulator::accumulated_map::InputAccumulatedValues;
 use crate::active_query::CompletedQuery;
 use crate::function::memo::Memo;
 use crate::function::{Configuration, IngredientImpl};
-use crate::revision::AtomicRevision;
 use crate::sync::atomic::AtomicBool;
 use crate::tracked_struct::TrackedStructInDb;
-use crate::zalsa::{Zalsa, ZalsaDatabase};
-use crate::zalsa_local::{QueryOrigin, QueryOriginRef, QueryRevisions, QueryRevisionsExtra};
-use crate::{DatabaseKeyIndex, Id};
+use crate::zalsa::ZalsaDatabase;
+use crate::zalsa_local::{QueryOrigin, QueryRevisions, QueryRevisionsExtra};
+use crate::Id;
 
 impl<C> IngredientImpl<C>
 where
@@ -88,11 +85,7 @@ where
             self.diff_outputs(zalsa, database_key_index, old_memo, &completed_query);
         }
 
-        let memo = Memo {
-            value: Some(value),
-            verified_at: AtomicRevision::from(revision),
-            revisions: completed_query.revisions,
-        };
+        let memo = Memo::new(Some(value), revision, completed_query.revisions);
 
         crate::tracing::debug!(
             "specify: about to add memo {:#?} for key {:?}",
@@ -106,38 +99,4 @@ where
         zalsa_local.add_output(database_key_index);
     }
 
-    /// Invoked when the query `executor` has been validated as having green inputs
-    /// and `key` is a value that was specified by `executor`.
-    /// Marks `key` as valid in the current revision since if `executor` had re-executed,
-    /// it would have specified `key` again.
-    pub(super) fn validate_specified_value(
-        &self,
-        zalsa: &Zalsa,
-        executor: DatabaseKeyIndex,
-        key: Id,
-    ) {
-        let memo_ingredient_index = self.memo_ingredient_index(zalsa, key);
-
-        let memo = match self.get_memo_from_table_for(zalsa, key, memo_ingredient_index) {
-            Some(m) => m,
-            None => return,
-        };
-
-        // If we are marking this as validated, it must be a value that was
-        // assigned by `executor`.
-        match memo.revisions.origin.as_ref() {
-            QueryOriginRef::Assigned(by_query) => assert_eq!(by_query, executor),
-            _ => panic!(
-                "expected a query assigned by `{:?}`, not `{:?}`",
-                executor, memo.revisions.origin,
-            ),
-        }
-
-        let database_key_index = self.database_key_index(key);
-        memo.mark_as_verified(zalsa, database_key_index);
-        #[cfg(feature = "accumulator")]
-        memo.revisions
-            .accumulated_inputs
-            .store(InputAccumulatedValues::Empty);
-    }
 }
